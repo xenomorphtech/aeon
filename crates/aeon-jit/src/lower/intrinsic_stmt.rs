@@ -3,7 +3,7 @@ use crate::lower::{reg_type, LoweredValue, LoweringState, VectorShiftKind};
 use crate::JitError;
 use aeonil::{Expr, IntrinsicName, IntrinsicOp, Reg};
 use cranelift_codegen::ir::types::{self};
-use cranelift_codegen::ir::{InstBuilder, MemFlags, Value};
+use cranelift_codegen::ir::{InstBuilder, Value};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 
@@ -27,14 +27,55 @@ impl LoweringState {
             | IntrinsicOp::Prfm
             | IntrinsicOp::Prfum
             | IntrinsicOp::Clrex => Ok(()),
-            IntrinsicOp::Ushr => self.lower_vector_shift_stmt_intrinsic(
-                module,
-                builder,
-                imports,
-                name,
-                operands,
-                VectorShiftKind::Ushr,
-            ),
+            IntrinsicOp::Mov
+            | IntrinsicOp::Movi
+            | IntrinsicOp::Mvni
+            | IntrinsicOp::Dup
+            | IntrinsicOp::Not
+            | IntrinsicOp::Mvn
+            | IntrinsicOp::Neg
+            | IntrinsicOp::Abs
+            | IntrinsicOp::Cnt
+            | IntrinsicOp::And
+            | IntrinsicOp::Orr
+            | IntrinsicOp::Eor
+            | IntrinsicOp::Bic
+            | IntrinsicOp::Orn
+            | IntrinsicOp::Add
+            | IntrinsicOp::Sub
+            | IntrinsicOp::Mul
+            | IntrinsicOp::Cmeq
+            | IntrinsicOp::Cmhi
+            | IntrinsicOp::Cmhs
+            | IntrinsicOp::Cmgt
+            | IntrinsicOp::Cmge
+            | IntrinsicOp::Umax
+            | IntrinsicOp::Umin
+            | IntrinsicOp::Smax
+            | IntrinsicOp::Smin
+            | IntrinsicOp::Fadd
+            | IntrinsicOp::Fsub
+            | IntrinsicOp::Fmul
+            | IntrinsicOp::Fdiv
+            | IntrinsicOp::Mla
+            | IntrinsicOp::Mls
+            | IntrinsicOp::Bsl
+            | IntrinsicOp::Bit
+            | IntrinsicOp::Bif
+            | IntrinsicOp::Shl
+            | IntrinsicOp::Ushr
+            | IntrinsicOp::Sshr => {
+                self.lower_lane_stmt_intrinsic(module, builder, imports, name, operands)
+            }
+            IntrinsicOp::Rev16 => {
+                self.lower_lane_reverse_intrinsic(module, builder, imports, name, operands, 16)
+            }
+            IntrinsicOp::Rev32 => {
+                self.lower_lane_reverse_intrinsic(module, builder, imports, name, operands, 32)
+            }
+            IntrinsicOp::Rev64 => {
+                self.lower_lane_reverse_intrinsic(module, builder, imports, name, operands, 64)
+            }
             IntrinsicOp::Urshr => self.lower_vector_shift_stmt_intrinsic(
                 module,
                 builder,
@@ -91,33 +132,69 @@ impl LoweringState {
                 operands,
                 VectorShiftKind::Uqshl,
             ),
-            IntrinsicOp::Uxtl => self.lower_vector_shift_stmt_intrinsic(
-                module,
-                builder,
-                imports,
-                name,
-                operands,
-                VectorShiftKind::Uxtl,
-            ),
-            IntrinsicOp::Ushll2 => self.lower_vector_shift_stmt_intrinsic(
-                module,
-                builder,
-                imports,
-                name,
-                operands,
-                VectorShiftKind::Ushll2,
-            ),
+            IntrinsicOp::Uxtl
+            | IntrinsicOp::Uxtl2
+            | IntrinsicOp::Sxtl
+            | IntrinsicOp::Sxtl2
+            | IntrinsicOp::Ushll
+            | IntrinsicOp::Ushll2
+            | IntrinsicOp::Sshll
+            | IntrinsicOp::Sshll2
+            | IntrinsicOp::Umull
+            | IntrinsicOp::Umull2
+            | IntrinsicOp::Smull
+            | IntrinsicOp::Smull2
+            | IntrinsicOp::Umlal
+            | IntrinsicOp::Umlal2
+            | IntrinsicOp::Smlal
+            | IntrinsicOp::Smlal2
+            | IntrinsicOp::Umlsl
+            | IntrinsicOp::Umlsl2
+            | IntrinsicOp::Smlsl
+            | IntrinsicOp::Smlsl2 => {
+                self.lower_lane_widen_intrinsic(module, builder, imports, name, operands)
+            }
+            IntrinsicOp::Xtn => {
+                self.lower_lane_narrow_intrinsic(module, builder, imports, name, operands, false)
+            }
+            IntrinsicOp::Xtn2 => {
+                self.lower_lane_narrow_intrinsic(module, builder, imports, name, operands, true)
+            }
+            IntrinsicOp::Zip1
+            | IntrinsicOp::Zip2
+            | IntrinsicOp::Uzp1
+            | IntrinsicOp::Uzp2
+            | IntrinsicOp::Trn1
+            | IntrinsicOp::Trn2
+            | IntrinsicOp::Ext => {
+                self.lower_lane_permute_intrinsic(module, builder, imports, name, operands)
+            }
+            IntrinsicOp::Tbl => {
+                self.lower_table_lookup_intrinsic(module, builder, imports, name, operands, false)
+            }
+            IntrinsicOp::Tbx => {
+                self.lower_table_lookup_intrinsic(module, builder, imports, name, operands, true)
+            }
+            IntrinsicOp::Addv
+            | IntrinsicOp::Umaxv
+            | IntrinsicOp::Uminv
+            | IntrinsicOp::Smaxv
+            | IntrinsicOp::Sminv
+            | IntrinsicOp::Uaddlv
+            | IntrinsicOp::Saddlv => {
+                self.lower_lane_reduce_intrinsic(module, builder, imports, name, operands)
+            }
+            IntrinsicOp::Addp => {
+                self.lower_lane_pairwise_add_intrinsic(module, builder, imports, name, operands)
+            }
             IntrinsicOp::Ld1 => {
-                self.lower_ldst1_stmt_intrinsic(module, builder, imports, name, operands, true)
+                self.lower_ldst1_list_intrinsic(module, builder, imports, name, operands, true)
             }
             IntrinsicOp::St1 => {
-                self.lower_ldst1_stmt_intrinsic(module, builder, imports, name, operands, false)
+                self.lower_ldst1_list_intrinsic(module, builder, imports, name, operands, false)
             }
-            IntrinsicOp::Movi => {
-                self.lower_vector_immediate_stmt_intrinsic(builder, name, operands, false)
-            }
-            IntrinsicOp::Mvni => {
-                self.lower_vector_immediate_stmt_intrinsic(builder, name, operands, true)
+            IntrinsicOp::Ld1r => {
+                self.lower_ld1r_intrinsic(module, builder, imports, name, operands)
             }
             IntrinsicOp::Uqrshrn2 => {
                 self.lower_uqrshrn2_stmt_intrinsic(module, builder, imports, name, operands)
@@ -133,24 +210,6 @@ impl LoweringState {
             }
             IntrinsicOp::Sqrdmlsh => {
                 self.lower_sqrdmlx_stmt_intrinsic(module, builder, imports, name, operands, true)
-            }
-            IntrinsicOp::Mla => {
-                self.lower_vector_mul_acc_intrinsic(module, builder, imports, name, operands, false)
-            }
-            IntrinsicOp::Mls => {
-                self.lower_vector_mul_acc_intrinsic(module, builder, imports, name, operands, true)
-            }
-            IntrinsicOp::Umull2 => {
-                self.lower_widening_lane_mul_intrinsic(module, builder, imports, operands, false)
-            }
-            IntrinsicOp::Umlal2 => self.lower_widening_lane_mul_acc_intrinsic(
-                module, builder, imports, operands, false, false,
-            ),
-            IntrinsicOp::Umlsl2 => self.lower_widening_lane_mul_acc_intrinsic(
-                module, builder, imports, operands, false, true,
-            ),
-            IntrinsicOp::Smull2 => {
-                self.lower_widening_lane_mul_intrinsic(module, builder, imports, operands, true)
             }
             IntrinsicOp::Msr => {
                 // MSR nzcv, Xn  →  write flags from register
@@ -201,20 +260,7 @@ impl LoweringState {
                     let a = self.coerce_float(builder, a, ty)?;
                     let b = self.lower_expr(module, builder, imports, &operands[1], Some(ty))?;
                     let b = self.coerce_float(builder, b, ty)?;
-                    // Compute SUB-style flags from float comparison
-                    let fsub_result = builder.ins().fsub(a.value, b.value);
-                    let result_bits = if ty == types::F32 {
-                        let bits = builder
-                            .ins()
-                            .bitcast(types::I32, MemFlags::new(), fsub_result);
-                        builder.ins().uextend(types::I64, bits)
-                    } else {
-                        builder
-                            .ins()
-                            .bitcast(types::I64, MemFlags::new(), fsub_result)
-                    };
-                    let fcmp_flags =
-                        self.pack_nzcv(builder, result_bits, types::I64, None, None)?;
+                    let fcmp_flags = self.compute_fcmp_flags(builder, a.value, b.value);
 
                     // Select: if condition, use fcmp flags; else use immediate nzcv
                     let imm_flags = builder.ins().iconst(types::I64, nzcv_imm as i64);
@@ -382,6 +428,84 @@ impl LoweringState {
                 };
                 self.write_reg(builder, &dst_reg, LoweredValue { value: result, ty })
             }
+            IntrinsicOp::Adcs | IntrinsicOp::Sbcs | IntrinsicOp::Ngcs => {
+                // operands: [dst, lhs, rhs], or [dst, rhs] for NGCS.
+                let op = name.op();
+                let expected = if op == IntrinsicOp::Ngcs { 2 } else { 3 };
+                if operands.len() < expected {
+                    return Err(JitError::UnsupportedStmt("carry arithmetic operand count"));
+                }
+                let dst_reg = match &operands[0] {
+                    Expr::Reg(reg) => reg.clone(),
+                    _ => return Err(JitError::UnsupportedStmt("carry arithmetic dest")),
+                };
+                let ty = self.resolve_int_type(Some(reg_type(&dst_reg)?), None)?;
+                let lhs = if op == IntrinsicOp::Ngcs {
+                    builder.ins().iconst(ty, 0)
+                } else {
+                    let lhs = self.lower_expr(module, builder, imports, &operands[1], Some(ty))?;
+                    self.coerce_int(builder, lhs, ty)?.value
+                };
+                let rhs = &operands[expected - 1];
+                let rhs = self.lower_expr(module, builder, imports, rhs, Some(ty))?;
+                let rhs = self.coerce_int(builder, rhs, ty)?.value;
+                let rhs = if op == IntrinsicOp::Adcs {
+                    rhs
+                } else {
+                    builder.ins().bnot(rhs)
+                };
+                let (result, flags) = self.compute_add_with_carry(builder, lhs, rhs, ty)?;
+                self.write_flags_value(builder, flags)?;
+                self.write_reg(builder, &dst_reg, LoweredValue { value: result, ty })
+            }
+            op if crc32_params(op).is_some() => {
+                // operands: [dst, accumulator, data]
+                let (poly, bytes) = crc32_params(op).expect("checked above");
+                if operands.len() < 3 {
+                    return Err(JitError::UnsupportedStmt("crc32 operand count"));
+                }
+                let dst_reg = match &operands[0] {
+                    Expr::Reg(reg) => reg.clone(),
+                    _ => return Err(JitError::UnsupportedStmt("crc32 dest")),
+                };
+                let acc =
+                    self.lower_expr(module, builder, imports, &operands[1], Some(types::I32))?;
+                let acc = self.coerce_int(builder, acc, types::I32)?.value;
+                let data_ty = if bytes == 8 { types::I64 } else { types::I32 };
+                let data =
+                    self.lower_expr(module, builder, imports, &operands[2], Some(data_ty))?;
+                let data = self.coerce_int(builder, data, data_ty)?.value;
+
+                // Bit-serial CRC, unrolled: no table and no helper call, so it
+                // lowers the same way for the JIT and for object output.
+                let poly = builder.ins().iconst(types::I32, i64::from(poly));
+                let mut crc = acc;
+                for index in 0..bytes {
+                    let byte = builder.ins().ushr_imm(data, i64::from(index) * 8);
+                    let byte = builder.ins().band_imm(byte, 0xff);
+                    let byte = if data_ty == types::I64 {
+                        builder.ins().ireduce(types::I32, byte)
+                    } else {
+                        byte
+                    };
+                    crc = builder.ins().bxor(crc, byte);
+                    for _ in 0..8 {
+                        let low = builder.ins().band_imm(crc, 1);
+                        let mask = builder.ins().ineg(low);
+                        let term = builder.ins().band(poly, mask);
+                        let shifted = builder.ins().ushr_imm(crc, 1);
+                        crc = builder.ins().bxor(shifted, term);
+                    }
+                }
+                self.write_reg(
+                    builder,
+                    &dst_reg,
+                    LoweredValue {
+                        value: crc,
+                        ty: types::I32,
+                    },
+                )
+            }
             _ => Err(JitError::UnsupportedStmt("stmt intrinsic")),
         }
     }
@@ -457,5 +581,20 @@ impl LoweringState {
                 ty: result_ty,
             },
         )
+    }
+}
+
+/// Reflected polynomial and data width in bytes of a CRC32 instruction.
+fn crc32_params(op: IntrinsicOp) -> Option<(u32, u8)> {
+    match op {
+        IntrinsicOp::Crc32b => Some((0xedb8_8320, 1)),
+        IntrinsicOp::Crc32h => Some((0xedb8_8320, 2)),
+        IntrinsicOp::Crc32w => Some((0xedb8_8320, 4)),
+        IntrinsicOp::Crc32x => Some((0xedb8_8320, 8)),
+        IntrinsicOp::Crc32cb => Some((0x82f6_3b78, 1)),
+        IntrinsicOp::Crc32ch => Some((0x82f6_3b78, 2)),
+        IntrinsicOp::Crc32cw => Some((0x82f6_3b78, 4)),
+        IntrinsicOp::Crc32cx => Some((0x82f6_3b78, 8)),
+        _ => None,
     }
 }

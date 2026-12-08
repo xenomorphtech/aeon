@@ -2,11 +2,11 @@
 //! 12-bit page offset into a fully-resolved 64-bit address constant, which
 //! downstream passes can use for direct memory references or symbol lookup.
 
-use aeonil::{BranchCond, Expr, Stmt};
+use aeonil::{BranchCond, Expr, Reg, Stmt};
 use std::cell::Cell;
 
-use crate::env::RegisterEnv;
-use crate::reduce_const::fold_expr;
+use crate::env::{regs_in, RegisterEnv};
+use crate::reduce_const::{fold_expr, map_flag_operands};
 
 fn fold_adr_add_with_count(expr: &Expr) -> (Expr, usize) {
     let count = Cell::new(0usize);
@@ -97,36 +97,53 @@ fn resolve_stmt_exprs_with_count(stmt: Stmt, env: &RegisterEnv) -> (Stmt, usize)
             )
         }
         Stmt::SetFlags { expr } => {
-            let (expr, count) = resolve_and_fold_with_count(&expr, env);
-            (Stmt::SetFlags { expr }, count)
+            // Only the operands: the operator decides how flags are set.
+            let count = Cell::new(0usize);
+            let expr = map_flag_operands(&expr, &|operand| {
+                let (operand, operand_count) = resolve_and_fold_with_count(operand, env);
+                count.set(count.get() + operand_count);
+                operand
+            });
+            (Stmt::SetFlags { expr }, count.get())
         }
         Stmt::Pair(a, b) => {
             let (a, a_count) = resolve_stmt_exprs_with_count(*a, env);
             let (b, b_count) = resolve_stmt_exprs_with_count(*b, env);
             (Stmt::Pair(Box::new(a), Box::new(b)), a_count + b_count)
         }
-        Stmt::Intrinsic { name, operands } => {
-            let mut count = 0usize;
-            let operands = operands
-                .iter()
-                .map(|e| {
-                    let (operand, operand_count) = resolve_and_fold_with_count(e, env);
-                    count += operand_count;
-                    operand
-                })
-                .collect();
-            (Stmt::Intrinsic { name, operands }, count)
-        }
+        // Statement intrinsics are left alone: an operand may be a register
+        // the intrinsic writes, and a constant cannot stand in for that.
         // Ret, Nop, Barrier, Trap: no expressions to resolve
         other => (other, 0),
     }
 }
 
-/// Forward-propagate ADRP/ADR values through register assignments and fold
-/// `Add(AdrpImm(page), Imm(offset))` into `Imm(page + offset)`.
+/// The value that may replace later reads of `dst` after `dst = value`, if
+/// there is one.
+///
+/// Only integer constants qualify. Anything else changes meaning when
+/// moved:
+/// - an expression over registers is wrong once one of them is redefined
+///   (`x29 = sp` after `sp` moved);
+/// - a float constant read through a general-purpose register is a bit
+///   pattern, not that float.
+///
+/// A constant assigned to a W register is forwarded as an `Imm32`, so the
+/// operations that read it stay 32-bit.
+fn forwardable(dst: &Reg, value: &Expr) -> Option<Expr> {
+    match (dst, value) {
+        (Reg::X(_), Expr::Imm(_) | Expr::AdrpImm(_) | Expr::AdrImm(_)) => Some(value.clone()),
+        (Reg::W(_), Expr::Imm(_) | Expr::Imm32(_)) => Expr::const_for_reg(dst, value.as_int_const()?),
+        _ => None,
+    }
+}
+
+/// Forward-propagate ADRP/ADR values and other integer constants through
+/// register assignments and fold `Add(AdrpImm(page), Imm(offset))` into
+/// `Imm(page + offset)`.
 ///
 /// This is the main entry point.  It walks the statement list in order,
-/// maintaining a `RegisterEnv` that maps registers to their known symbolic
+/// maintaining a `RegisterEnv` that maps registers to their known constant
 /// values.  For each `Assign`, it resolves the source expression (substituting
 /// known register values), constant-folds, and then applies the ADRP+ADD
 /// pattern match.
@@ -143,7 +160,10 @@ pub(crate) fn resolve_adrp_add_with_stats(stmts: Vec<Stmt>) -> (Vec<Stmt>, usize
         match stmt {
             Stmt::Assign { dst, src } => {
                 let (folded, count) = resolve_and_fold_with_count(&src, &env);
-                env.assign(dst.clone(), folded.clone());
+                match forwardable(&dst, &folded) {
+                    Some(constant) => env.assign(dst.clone(), constant),
+                    None => env.remove(&dst),
+                }
                 result.push(Stmt::Assign { dst, src: folded });
                 resolutions += count;
             }
@@ -163,7 +183,16 @@ pub(crate) fn resolve_adrp_add_with_stats(stmts: Vec<Stmt>) -> (Vec<Stmt>, usize
                     target: resolved_target,
                 });
                 env.invalidate_caller_saved();
+                env.remove(&Reg::X(30));
                 resolutions += count;
+            }
+            Stmt::Intrinsic { name, operands } => {
+                // It may write any register it names (a destination, or the
+                // base of a post-indexed load).
+                for reg in operands.iter().flat_map(regs_in) {
+                    env.remove(&reg);
+                }
+                result.push(Stmt::Intrinsic { name, operands });
             }
             other => {
                 let (stmt, count) = resolve_stmt_exprs_with_count(other, &env);
@@ -340,5 +369,54 @@ mod tests {
         ];
         let result = resolve_adrp_add(stmts);
         assert_eq!(result[2], assign(Reg::X(19), Expr::Imm(0x5010)));
+    }
+
+    // A constant in a W register is forwarded as a 32-bit constant, so the
+    // shift that reads it stays within 32 bits.
+    #[test]
+    fn w_constant_is_forwarded_at_32_bits() {
+        let stmts = vec![
+            assign(Reg::W(1), Expr::Imm(0xffff_ffff)),
+            assign(
+                Reg::W(8),
+                aeonil::e_lsr(Expr::Reg(Reg::W(1)), Expr::Imm(4)),
+            ),
+            assign(
+                Reg::W(9),
+                aeonil::e_asr(Expr::Reg(Reg::W(1)), Expr::Reg(Reg::W(2))),
+            ),
+        ];
+        let result = resolve_adrp_add(stmts);
+        assert_eq!(result[1], assign(Reg::W(8), Expr::Imm32(0x0fff_ffff)));
+        // Not foldable, but still a 32-bit shift.
+        assert_eq!(
+            result[2],
+            assign(
+                Reg::W(9),
+                aeonil::e_asr(Expr::Imm32(0xffff_ffff), Expr::Reg(Reg::W(2)))
+            )
+        );
+    }
+
+    // Writing the W view ends what was known about the X view, and the
+    // other way round.
+    #[test]
+    fn w_and_x_views_invalidate_each_other() {
+        let stmts = vec![
+            assign(Reg::X(1), Expr::Imm(u64::MAX)),
+            assign(Reg::W(1), Expr::Imm(5)),
+            assign(Reg::X(8), e_add(Expr::Reg(Reg::X(1)), Expr::Imm(1))),
+            assign(Reg::X(1), Expr::Reg(Reg::X(0))),
+            assign(Reg::W(9), e_add(Expr::Reg(Reg::W(1)), Expr::Imm(1))),
+        ];
+        let result = resolve_adrp_add(stmts);
+        assert_eq!(
+            result[2],
+            assign(Reg::X(8), e_add(Expr::Reg(Reg::X(1)), Expr::Imm(1)))
+        );
+        assert_eq!(
+            result[4],
+            assign(Reg::W(9), e_add(Expr::Reg(Reg::W(1)), Expr::Imm(1)))
+        );
     }
 }

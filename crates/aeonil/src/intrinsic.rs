@@ -48,12 +48,17 @@ macro_rules! intrinsic_ops {
 
 intrinsic_ops! {
     // Scalar integer
-    Movk => "movk",
     Smulh => "smulh",
     Umulh => "umulh",
     Adc => "adc",
     Sbc => "sbc",
     Ngc => "ngc",
+    // Flag-setting carry arithmetic. These are statements, not expressions:
+    // the result and the new flags both depend on the old carry, so neither
+    // can be computed after the other has been written.
+    Adcs => "adcs",
+    Sbcs => "sbcs",
+    Ngcs => "ngcs",
     Rev16 => "rev16",
     Rev32 => "rev32",
     Extr => "extr",
@@ -110,8 +115,21 @@ intrinsic_ops! {
     Ucvtf => "ucvtf",
     Fcvtzs => "fcvtzs",
     Fcvtzu => "fcvtzu",
+    Fcvtms => "fcvtms",
+    Fcvtmu => "fcvtmu",
+    Fcvtps => "fcvtps",
+    Fcvtpu => "fcvtpu",
+    Fcvtns => "fcvtns",
+    Fcvtnu => "fcvtnu",
+    Fcvtas => "fcvtas",
+    Fcvtau => "fcvtau",
     Fcmla => "fcmla",
     Fmulx => "fmulx",
+    // Vector forms; the scalar forms are `Expr::FAdd` and friends.
+    Fadd => "fadd",
+    Fsub => "fsub",
+    Fmul => "fmul",
+    Fdiv => "fdiv",
 
     // SIMD bitwise
     And => "and",
@@ -132,21 +150,69 @@ intrinsic_ops! {
     Dup => "dup",
     Umov => "umov",
     Ld1 => "ld1",
+    Ld1r => "ld1r",
     St1 => "st1",
 
     // SIMD arithmetic and compare
     Add => "add",
+    Sub => "sub",
+    Mul => "mul",
+    Neg => "neg",
+    Abs => "abs",
+    Mov => "mov",
     Cmeq => "cmeq",
+    Cmhi => "cmhi",
+    Cmhs => "cmhs",
+    Cmgt => "cmgt",
+    Cmge => "cmge",
+    Umax => "umax",
+    Umin => "umin",
+    Smax => "smax",
+    Smin => "smin",
+    Rev64 => "rev64",
     Mla => "mla",
     Mls => "mls",
+    Umull => "umull",
     Umull2 => "umull2",
-    Umlal2 => "umlal2",
-    Umlsl2 => "umlsl2",
+    Smull => "smull",
     Smull2 => "smull2",
+    Umlal => "umlal",
+    Umlal2 => "umlal2",
+    Smlal => "smlal",
+    Smlal2 => "smlal2",
+    Umlsl => "umlsl",
+    Umlsl2 => "umlsl2",
+    Smlsl => "smlsl",
+    Smlsl2 => "smlsl2",
     Sqrdmlah => "sqrdmlah",
     Sqrdmlsh => "sqrdmlsh",
 
+    // SIMD narrowing, permutes and table lookup
+    Xtn => "xtn",
+    Xtn2 => "xtn2",
+    Zip1 => "zip1",
+    Zip2 => "zip2",
+    Uzp1 => "uzp1",
+    Uzp2 => "uzp2",
+    Trn1 => "trn1",
+    Trn2 => "trn2",
+    Ext => "ext",
+    Tbl => "tbl",
+    Tbx => "tbx",
+
+    // SIMD reductions: one result from all lanes, or from adjacent pairs
+    Addv => "addv",
+    Umaxv => "umaxv",
+    Uminv => "uminv",
+    Smaxv => "smaxv",
+    Sminv => "sminv",
+    Uaddlv => "uaddlv",
+    Saddlv => "saddlv",
+    Addp => "addp",
+
     // SIMD shifts
+    Shl => "shl",
+    Sshr => "sshr",
     Ushr => "ushr",
     Urshr => "urshr",
     Usra => "usra",
@@ -156,7 +222,13 @@ intrinsic_ops! {
     Sqshlu => "sqshlu",
     Uqshl => "uqshl",
     Uxtl => "uxtl",
+    Uxtl2 => "uxtl2",
+    Sxtl => "sxtl",
+    Sxtl2 => "sxtl2",
+    Ushll => "ushll",
     Ushll2 => "ushll2",
+    Sshll => "sshll",
+    Sshll2 => "sshll2",
     Uqrshrn2 => "uqrshrn2",
 }
 
@@ -316,6 +388,21 @@ impl PartialEq<String> for IntrinsicName {
     }
 }
 
+/// An intrinsic name is its text on the wire: `"add.2d"`.
+#[cfg(feature = "serde")]
+impl serde::Serialize for IntrinsicName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.text)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for IntrinsicName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,8 +425,8 @@ mod tests {
 
     #[test]
     fn scalar_name_has_no_arrangement() {
-        let name = IntrinsicName::new("movk");
-        assert_eq!(name.op(), IntrinsicOp::Movk);
+        let name = IntrinsicName::new("smulh");
+        assert_eq!(name.op(), IntrinsicOp::Smulh);
         assert_eq!(name.suffix(), None);
         assert_eq!(name.arrangement(), None);
     }

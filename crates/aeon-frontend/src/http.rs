@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-use crate::service::{tools_list, AeonFrontend};
+use aeon_service::service::{tools_list, AeonFrontend};
 
 pub fn run() {
     let bind_addr = std::env::args()
@@ -72,7 +72,7 @@ fn handle_call(body: Value, frontend: &mut AeonFrontend) -> (u16, Value) {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    match frontend.call_tool(name, &args) {
+    match frontend.call_tool_typed(name, &args) {
         Ok(result) => (
             200,
             json!({
@@ -85,7 +85,8 @@ fn handle_call(body: Value, frontend: &mut AeonFrontend) -> (u16, Value) {
             400,
             json!({
                 "ok": false,
-                "error": error,
+                "error": error.message,
+                "code": error.code.as_str(),
                 "state": frontend.status(),
             }),
         ),
@@ -120,7 +121,7 @@ mod tests {
     use serde_json::json;
 
     use super::handle_call;
-    use crate::service::AeonFrontend;
+    use aeon_service::service::AeonFrontend;
 
     fn sample_binary_path() -> String {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

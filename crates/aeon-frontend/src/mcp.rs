@@ -7,7 +7,7 @@ use std::io::{BufRead, Write};
 
 use serde_json::{json, Value};
 
-use crate::service::{tools_list, AeonFrontend};
+use aeon_service::service::{tools_list, AeonFrontend};
 
 pub fn run() {
     let stdin = std::io::stdin();
@@ -72,14 +72,15 @@ fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let result = match frontend.call_tool(name, &args) {
+            let result = match frontend.call_tool_typed(name, &args) {
                 Ok(value) => json!({
                     "content": [{"type": "text", "text": serde_json::to_string(&value).unwrap()}],
                     "isError": false
                 }),
-                Err(message) => json!({
-                    "content": [{"type": "text", "text": message}],
-                    "isError": true
+                Err(error) => json!({
+                    "content": [{"type": "text", "text": error.message}],
+                    "isError": true,
+                    "_meta": {"code": error.code.as_str()}
                 }),
             };
 
@@ -132,7 +133,7 @@ mod tests {
     use serde_json::json;
 
     use super::dispatch;
-    use crate::service::AeonFrontend;
+    use aeon_service::service::AeonFrontend;
 
     fn sample_binary_path() -> String {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

@@ -2,7 +2,7 @@ use crate::imports::Imports;
 use crate::lower::{LoweredValue, LoweringState};
 use crate::JitError;
 use aeonil::Expr;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::types::{self, I16X8, I32X4, I64X2, I8X16};
 use cranelift_codegen::ir::{InstBuilder, MemFlags, Type, Value};
@@ -27,6 +27,11 @@ impl LoweringState {
                     ty,
                 })
             }
+            // Typed: 32 bits whatever the context asks for, like a W register.
+            Expr::Imm32(value) => Ok(LoweredValue {
+                value: self.iconst(builder, types::I32, u64::from(*value))?,
+                ty: types::I32,
+            }),
             Expr::FImm(value) => {
                 let ty = self.resolve_float_type(hint, Some(expr))?;
                 let value = match ty {
@@ -43,10 +48,10 @@ impl LoweringState {
                 let addr = self.coerce_int(builder, addr, self.pointer_type)?;
                 if let Some(callback) = imports.memory_read {
                     if imports.memory_read_addr_only {
-                        builder.ins().call(callback, &[addr.value]);
+                        imports.call_hook(builder, callback, &[addr.value]);
                     } else {
                         let size = builder.ins().iconst(types::I8, i64::from(*size));
-                        builder.ins().call(callback, &[addr.value, size]);
+                        imports.call_hook(builder, callback, &[addr.value, size]);
                     }
                 }
                 let value = builder.ins().load(load_ty, MemFlags::new(), addr.value, 0);
@@ -91,8 +96,21 @@ impl LoweringState {
                 let rhs = self.lower_expr(module, builder, imports, rhs, Some(ty))?;
                 let lhs = self.coerce_int(builder, lhs, ty)?;
                 let rhs = self.coerce_int(builder, rhs, ty)?;
+                // AArch64 SDIV never traps: x / 0 is 0 and MIN / -1 is MIN.
+                // Divide by 1 in both cases so the host instruction cannot
+                // fault, then zero the result for the divide-by-zero case.
+                let by_zero = builder.ins().icmp_imm(IntCC::Equal, rhs.value, 0);
+                let by_minus_one = builder.ins().icmp_imm(IntCC::Equal, rhs.value, -1);
+                let min = builder.ins().iconst(ty, i64::MIN >> (64 - ty.bits()));
+                let lhs_is_min = builder.ins().icmp(IntCC::Equal, lhs.value, min);
+                let overflows = builder.ins().band(by_minus_one, lhs_is_min);
+                let unsafe_divisor = builder.ins().bor(by_zero, overflows);
+                let one = builder.ins().iconst(ty, 1);
+                let divisor = builder.ins().select(unsafe_divisor, one, rhs.value);
+                let quotient = builder.ins().sdiv(lhs.value, divisor);
+                let zero = builder.ins().iconst(ty, 0);
                 Ok(LoweredValue {
-                    value: builder.ins().sdiv(lhs.value, rhs.value),
+                    value: builder.ins().select(by_zero, zero, quotient),
                     ty,
                 })
             }
@@ -102,8 +120,14 @@ impl LoweringState {
                 let rhs = self.lower_expr(module, builder, imports, rhs, Some(ty))?;
                 let lhs = self.coerce_int(builder, lhs, ty)?;
                 let rhs = self.coerce_int(builder, rhs, ty)?;
+                // AArch64 UDIV never traps: x / 0 is 0.
+                let by_zero = builder.ins().icmp_imm(IntCC::Equal, rhs.value, 0);
+                let one = builder.ins().iconst(ty, 1);
+                let divisor = builder.ins().select(by_zero, one, rhs.value);
+                let quotient = builder.ins().udiv(lhs.value, divisor);
+                let zero = builder.ins().iconst(ty, 0);
                 Ok(LoweredValue {
-                    value: builder.ins().udiv(lhs.value, rhs.value),
+                    value: builder.ins().select(by_zero, zero, quotient),
                     ty,
                 })
             }
@@ -297,6 +321,26 @@ impl LoweringState {
                 lsb,
                 width,
             } => {
+                let dst_ty = self.infer_expr_type(dst);
+                if matches!(dst_ty, Some(ty) if ty.is_vector()) {
+                    // A lane of a vector register: `ins v3.s[1], w0`.
+                    let vec_ty = crate::lower::lanes::full_vector_type(*width)
+                        .map_err(|_| JitError::UnsupportedExpr("vector insert width"))?;
+                    let lane_ty = vec_ty.lane_type();
+                    if *lsb % *width != 0 || u16::from(*lsb) + u16::from(*width) > 128 {
+                        return Err(JitError::UnsupportedExpr("vector insert alignment"));
+                    }
+                    let vector = self.lower_expr(module, builder, imports, dst, Some(I8X16))?;
+                    let vector = self.coerce_value(builder, vector, I8X16)?;
+                    let vector = self.bitcast_value(builder, vec_ty, vector.value, vector.ty);
+                    let lane = self.lower_expr(module, builder, imports, src, Some(lane_ty))?;
+                    let lane = self.coerce_int(builder, lane, lane_ty)?;
+                    let inserted = builder.ins().insertlane(vector, lane.value, *lsb / *width);
+                    return Ok(LoweredValue {
+                        value: self.bitcast_value(builder, I8X16, inserted, vec_ty),
+                        ty: I8X16,
+                    });
+                }
                 let target = self.resolve_int_type(hint, Some(expr))?;
                 let dst = self.lower_expr(module, builder, imports, dst, Some(target))?;
                 let src = self.lower_expr(module, builder, imports, src, Some(target))?;
@@ -318,22 +362,26 @@ impl LoweringState {
             }
             Expr::FAdd(lhs, rhs) => {
                 self.lower_float_binop(module, builder, imports, lhs, rhs, hint, |b, a, c| {
-                    b.ins().fadd(a, c)
+                    let result = b.ins().fadd(a, c);
+                    default_nan_if_generated(b, result, a, c)
                 })
             }
             Expr::FSub(lhs, rhs) => {
                 self.lower_float_binop(module, builder, imports, lhs, rhs, hint, |b, a, c| {
-                    b.ins().fsub(a, c)
+                    let result = b.ins().fsub(a, c);
+                    default_nan_if_generated(b, result, a, c)
                 })
             }
             Expr::FMul(lhs, rhs) => {
                 self.lower_float_binop(module, builder, imports, lhs, rhs, hint, |b, a, c| {
-                    b.ins().fmul(a, c)
+                    let result = b.ins().fmul(a, c);
+                    default_nan_if_generated(b, result, a, c)
                 })
             }
             Expr::FDiv(lhs, rhs) => {
                 self.lower_float_binop(module, builder, imports, lhs, rhs, hint, |b, a, c| {
-                    b.ins().fdiv(a, c)
+                    let result = b.ins().fdiv(a, c);
+                    default_nan_if_generated(b, result, a, c)
                 })
             }
             Expr::FNeg(inner) => {
@@ -348,7 +396,8 @@ impl LoweringState {
             }
             Expr::FSqrt(inner) => {
                 self.lower_float_unop(module, builder, imports, inner, hint, |b, v| {
-                    b.ins().sqrt(v)
+                    let result = b.ins().sqrt(v);
+                    default_nan_if_generated(b, result, v, v)
                 })
             }
             Expr::FMax(lhs, rhs) => {
@@ -391,7 +440,8 @@ impl LoweringState {
                 let inner = self.lower_expr(module, builder, imports, inner, Some(source_ty))?;
                 let inner = self.coerce_float(builder, inner, source_ty)?;
                 Ok(LoweredValue {
-                    value: builder.ins().fcvt_to_sint(target, inner.value),
+                    // FCVTZS saturates and maps NaN to 0; it never traps.
+                    value: builder.ins().fcvt_to_sint_sat(target, inner.value),
                     ty: target,
                 })
             }
@@ -530,4 +580,27 @@ impl LoweringState {
             ty,
         })
     }
+}
+
+/// AArch64 returns the default NaN (sign clear) when an operation on non-NaN
+/// inputs is invalid, such as `0.0 / 0.0`. The host may set the sign bit, so
+/// replace a NaN that did not come from an operand.
+pub(crate) fn default_nan_if_generated(
+    builder: &mut FunctionBuilder<'_>,
+    result: Value,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    let ty = builder.func.dfg.value_type(result);
+    let result_is_nan = builder.ins().fcmp(FloatCC::Unordered, result, result);
+    let inputs_ordered = builder.ins().fcmp(FloatCC::Ordered, lhs, rhs);
+    let generated = builder.ins().band(result_is_nan, inputs_ordered);
+    let default_nan = if ty == types::F32 {
+        builder.ins().f32const(Ieee32::with_bits(0x7fc0_0000))
+    } else {
+        builder
+            .ins()
+            .f64const(Ieee64::with_bits(0x7ff8_0000_0000_0000))
+    };
+    builder.ins().select(generated, default_nan, result)
 }
